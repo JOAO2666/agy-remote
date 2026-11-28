@@ -35,8 +35,8 @@ android {
         minSdk = 31
         targetSdk = 36
         // Matches the iOS app (project.yml MARKETING_VERSION / CURRENT_PROJECT_VERSION).
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.2.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 

@@ -11,6 +11,7 @@ interface P2PTransport {
     fun identity(): JSONObject
     fun parseTicket(raw: String): JSONObject
     fun setRelayAllowed(allowed: Boolean)
+    fun resetNetwork(closeExisting: Boolean = false) {}
 
     /** Blocking; call from a background dispatcher. */
     fun request(ticket: String, method: String, params: JSONObject, timeoutMs: Int = 15_000): JSONObject
@@ -36,6 +37,7 @@ object NativeP2P {
     @JvmStatic external fun nativeCreate(secretHex: String?): Long
     @JvmStatic external fun nativeDestroy(handle: Long)
     @JvmStatic external fun nativeSetRelayAllowed(handle: Long, allowed: Boolean)
+    @JvmStatic external fun nativeResetNetwork(handle: Long, closeExisting: Boolean)
     @JvmStatic external fun nativeIdentityJson(handle: Long): String
     @JvmStatic external fun nativeParseTicket(raw: String): String
     @JvmStatic external fun nativeRequest(handle: Long, ticket: String, method: String, params: String, timeoutMs: Int): String
@@ -49,6 +51,9 @@ class NativeTransport(secretHex: String?) : P2PTransport {
     override fun identity() = JSONObject(NativeP2P.nativeIdentityJson(handle))
     override fun parseTicket(raw: String) = JSONObject(NativeP2P.nativeParseTicket(raw))
     override fun setRelayAllowed(allowed: Boolean) = NativeP2P.nativeSetRelayAllowed(handle, allowed)
+    override fun resetNetwork(closeExisting: Boolean) {
+        if (handle != 0L) NativeP2P.nativeResetNetwork(handle, closeExisting)
+    }
 
     override fun request(ticket: String, method: String, params: JSONObject, timeoutMs: Int): JSONObject =
         JSONObject(NativeP2P.nativeRequest(handle, ticket, method, params.toString(), timeoutMs))

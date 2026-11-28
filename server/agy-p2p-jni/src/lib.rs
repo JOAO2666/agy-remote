@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,8 +20,8 @@ use agy_p2p_common::{
 };
 use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
-    endpoint::{Connection, presets},
+    Endpoint, EndpointId, RelayMode, SecretKey,
+    endpoint::{Connection, QuicTransportConfig, presets},
 };
 use jni::{
     JNIEnv,
@@ -34,12 +34,21 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, oneshot};
 
 /// Events that end a streamed request.
 const TERMINAL_EVENTS: [&str; 3] = ["turn.finished", "turn.stopped", "turn.failed"];
+/// Max time to wait for a freshly bound Iroh endpoint to establish its home relay link.
+const ONLINE_WAIT: Duration = Duration::from_millis(2200);
+/// Dial timeout using addresses/relay embedded in the pairing ticket before DHT fallback.
+const INITIAL_DIAL_TIMEOUT: Duration = Duration::from_millis(6500);
+/// Bounded Mainline DHT lookup timeout used only if the ticket dial fails.
+const DHT_LOOKUP_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Short timeout on cached connections for quick metadata/list calls before evicting zombies.
+const REUSED_FAST_RPC_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub struct Client {
     runtime: tokio::runtime::Runtime,
     secret_bytes: [u8; 32],
     endpoint: AsyncMutex<Option<(bool, Endpoint)>>,
     relay_allowed: AtomicBool,
+    network_epoch: AtomicU64,
     dht: OnceCell<Option<Dht>>,
     connections: AsyncMutex<HashMap<EndpointId, Connection>>,
     cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
@@ -62,6 +71,7 @@ impl Client {
             secret_bytes,
             endpoint: AsyncMutex::new(None),
             relay_allowed: AtomicBool::new(false),
+            network_epoch: AtomicU64::new(0),
             dht: OnceCell::new(),
             connections: AsyncMutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
@@ -77,37 +87,101 @@ impl Client {
         })
     }
 
+    async fn drain_connections(&self, close: bool) {
+        let stale: Vec<Connection> = self.connections.lock().await.drain().map(|(_, c)| c).collect();
+        if close {
+            for conn in stale {
+                conn.close(0u32.into(), b"network_reset");
+            }
+        }
+    }
+
+    /// Drops cached connections and closes the current Endpoint in the background so the next
+    /// request binds fresh sockets and a fresh relay WebSocket.
+    async fn rebind_endpoint(&self) {
+        self.network_epoch.fetch_add(1, Ordering::AcqRel);
+        self.drain_connections(true).await;
+        let stale = {
+            let mut slot = self.endpoint.lock().await;
+            slot.take().map(|(_, ep)| ep)
+        };
+        if let Some(ep) = stale {
+            self.runtime.spawn(async move {
+                ep.close().await;
+            });
+        }
+    }
+
+    /// Notifies Iroh of an Android foreground resume or OS network transition and evicts cached
+    /// connection handles so callers do not stall on half-open sockets.
+    pub fn reset_network(&self, close_existing: bool) {
+        self.runtime.block_on(async {
+            self.network_epoch.fetch_add(1, Ordering::AcqRel);
+            self.drain_connections(close_existing).await;
+            let ep = {
+                let mut slot = self.endpoint.lock().await;
+                if let Some((_, cur)) = slot.as_ref() {
+                    if cur.is_closed() {
+                        slot.take();
+                        None
+                    } else {
+                        Some(cur.clone())
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(ep) = ep {
+                ep.network_change().await;
+                if self.relay_allowed.load(Ordering::Relaxed) {
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
+                }
+            }
+        });
+    }
+
     async fn get_endpoint(&self) -> Result<Endpoint, String> {
         let want_relay = self.relay_allowed.load(Ordering::Relaxed);
         let mut slot = self.endpoint.lock().await;
         if let Some((built_with, ep)) = slot.as_ref()
             && *built_with == want_relay
+            && !ep.is_closed()
         {
             return Ok(ep.clone());
         }
         if let Some((_, stale)) = slot.take() {
-            self.connections.lock().await.clear();
-            stale.close().await;
+            self.drain_connections(true).await;
+            self.runtime.spawn(async move {
+                stale.close().await;
+            });
         }
         let mode = if want_relay { RelayMode::Default } else { RelayMode::Disabled };
+        // Keepalive probes prevent silent NAT/relay drops while the app stays active.
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(Duration::from_secs(4))
+            .build();
         let fresh = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::from_bytes(&self.secret_bytes))
             .alpns(vec![AGY_ALPN.to_vec()])
             .relay_mode(mode)
+            .transport_config(transport)
             .bind()
             .await
             .map_err(|e| format!("Failed to bind Iroh QUIC endpoint: {e}"))?;
+        if want_relay {
+            let _ = tokio::time::timeout(ONLINE_WAIT, fresh.online()).await;
+        }
         *slot = Some((want_relay, fresh.clone()));
         Ok(fresh)
     }
 
-    async fn connect(&self, ticket: &PairingTicket, timeout: Duration) -> Result<Connection, String> {
+    async fn connect(&self, ticket: &PairingTicket, timeout: Duration) -> Result<(Connection, bool), String> {
         let target_id = ticket.parsed_endpoint_id()?;
         {
             let mut guard = self.connections.lock().await;
             if let Some(existing) = guard.get(&target_id) {
                 if existing.close_reason().is_none() {
-                    return Ok(existing.clone());
+                    return Ok((existing.clone(), true));
                 }
                 guard.remove(&target_id);
             }
@@ -115,14 +189,14 @@ impl Client {
         let endpoint = self.get_endpoint().await?;
         let with_relay = self.relay_allowed.load(Ordering::Relaxed);
         let initial = ticket.to_endpoint_addr(None, with_relay)?;
-        let fast = timeout.min(Duration::from_millis(3200));
+        let fast = timeout.min(INITIAL_DIAL_TIMEOUT);
         let conn = match tokio::time::timeout(fast, endpoint.connect(initial, AGY_ALPN)).await {
             Ok(Ok(c)) => c,
             _ => {
                 let dht = self.dht.get_or_init(|| async { Dht::client().ok() }).await.as_ref();
                 let record = match dht {
                     Some(dht) => tokio::time::timeout(
-                        Duration::from_millis(3500),
+                        DHT_LOOKUP_TIMEOUT,
                         resolve_dht_endpoint(dht, &target_id),
                     )
                     .await
@@ -130,11 +204,12 @@ impl Client {
                     .flatten(),
                     None => None,
                 };
-                let addr = if record.is_some() {
-                    ticket.to_endpoint_addr(record.as_ref(), with_relay)?
-                } else {
-                    EndpointAddr::new(target_id)
-                };
+                // Keep ticket relay/IP hints even if DHT returned None.
+                let addr = ticket.to_endpoint_addr(record.as_ref(), with_relay)?;
+                endpoint.network_change().await;
+                if with_relay {
+                    let _ = tokio::time::timeout(Duration::from_millis(800), endpoint.online()).await;
+                }
                 tokio::time::timeout(timeout, endpoint.connect(addr, AGY_ALPN))
                     .await
                     .map_err(|_| "P2P connection timed out".to_string())?
@@ -145,7 +220,7 @@ impl Client {
             return Err("Peer EndpointId mismatch".to_string());
         }
         self.connections.lock().await.insert(target_id, conn.clone());
-        Ok(conn)
+        Ok((conn, false))
     }
 
     /// Forgets and closes `conn` if it is still the cached connection to its computer.
@@ -171,17 +246,26 @@ impl Client {
             Err(e) => return transport_error(&e),
         };
         let budget = Duration::from_millis(u64::from(timeout_ms.max(1500)));
+        let dial_budget = budget.min(Duration::from_secs(10));
         let began = Instant::now();
         self.runtime.block_on(async {
             let mut failure = String::from("Failed to complete P2P request");
-            for _ in 0..2 {
-                let conn = match self.connect(&ticket, budget).await {
-                    Ok(c) => c,
+            for attempt in 0..2 {
+                let epoch = self.network_epoch.load(Ordering::Acquire);
+                let (conn, reused) = match self.connect(&ticket, dial_budget).await {
+                    Ok(pair) => pair,
                     Err(e) => {
                         failure = e;
+                        if attempt == 0 {
+                            self.rebind_endpoint().await;
+                        }
                         continue;
                     }
                 };
+                if reused && self.network_epoch.load(Ordering::Acquire) != epoch {
+                    self.close_if_current(&conn).await;
+                    continue;
+                }
                 let envelope = ClientEnvelope {
                     auth_token: ticket.auth_token.clone(),
                     request_id: format!("rpc-{}", rand::random::<u64>()),
@@ -204,15 +288,27 @@ impl Client {
                     }
                     Ok::<Value, String>(reply)
                 };
-                match tokio::time::timeout(budget, exchange).await {
+                let exchange_budget = if reused && matches!(method, "connector.info" | "chats.list") {
+                    budget.min(REUSED_FAST_RPC_TIMEOUT)
+                } else {
+                    budget
+                };
+                match tokio::time::timeout(exchange_budget, exchange).await {
                     Ok(Ok(v)) => return v,
-                    Ok(Err(e)) => failure = e,
+                    Ok(Err(e)) => {
+                        failure = e;
+                        self.close_if_current(&conn).await;
+                        if attempt == 0 && !reused {
+                            self.rebind_endpoint().await;
+                        }
+                    }
                     Err(_) => {
                         failure = "RPC timed out over P2P QUIC".into();
-                        // No reply in time: the computer is likely gone (e.g. agy-connector restarted).
-                        // Closing the connection also ends turn streams waiting on it, instead of
-                        // leaving them open until the QUIC idle timeout.
+                        // No reply in time: the computer is likely gone or the socket stalled.
                         self.close_if_current(&conn).await;
+                        if attempt == 0 && !reused {
+                            self.rebind_endpoint().await;
+                        }
                     }
                 }
                 self.invalidate(&ticket).await;
@@ -246,12 +342,15 @@ impl Client {
         let began = Instant::now();
         let dial = Duration::from_secs(10);
         let outcome: Result<(), String> = self.runtime.block_on(async {
-            let mut conn = self.connect(&ticket, dial).await?;
+            let (mut conn, reused) = self.connect(&ticket, dial).await?;
             let (mut tx, mut rx) = match conn.open_bi().await {
                 Ok(pair) => pair,
                 Err(_) => {
-                    self.invalidate(&ticket).await;
-                    conn = self.connect(&ticket, dial).await?;
+                    self.close_if_current(&conn).await;
+                    if !reused {
+                        self.rebind_endpoint().await;
+                    }
+                    (conn, _) = self.connect(&ticket, dial).await?;
                     conn.open_bi().await.map_err(|e| format!("QUIC open_bi error: {e}"))?
                 }
             };
@@ -364,6 +463,18 @@ pub extern "system" fn Java_moe_n4tsu_agyremote_net_NativeP2P_nativeSetRelayAllo
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_moe_n4tsu_agyremote_net_NativeP2P_nativeResetNetwork(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    close_existing: jboolean,
+) {
+    if let Some(c) = client(handle) {
+        c.reset_network(close_existing != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_moe_n4tsu_agyremote_net_NativeP2P_nativeIdentityJson(
     mut env: JNIEnv,
     _: JClass,
@@ -447,5 +558,35 @@ pub extern "system" fn Java_moe_n4tsu_agyremote_net_NativeP2P_nativeCancel(
     let id = jstr(&mut env, &request_id);
     if let Some(c) = client(handle) {
         c.cancel(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_network_bumps_epoch_without_endpoint() {
+        let client = Client::new("").expect("client initializes");
+        assert_eq!(client.network_epoch.load(Ordering::Relaxed), 0);
+        client.reset_network(true);
+        assert_eq!(client.network_epoch.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ticket_fallback_preserves_relay_and_addrs_without_dht_record() {
+        let client = Client::new("").expect("client initializes");
+        let id = client.identity();
+        let endpoint_id = id["endpoint_id"].as_str().unwrap();
+        let raw = format!(
+            "agy-rem://pair?id={endpoint_id}&token=tok123&relay=https%3A%2F%2Fuse1-1.relay.n0.iroh.link.%2F&addrs=129.148.23.167%3A58407"
+        );
+        let ticket = PairingTicket::parse_any(&raw).expect("ticket parses");
+        let addr = ticket.to_endpoint_addr(None, true).expect("addr builds");
+        assert!(addr.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(_))));
+        assert!(addr.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Ip(_))));
+        let addr_no_relay = ticket.to_endpoint_addr(None, false).expect("addr builds");
+        assert!(!addr_no_relay.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(_))));
+        assert!(addr_no_relay.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Ip(_))));
     }
 }

@@ -1,6 +1,9 @@
 package moe.n4tsu.agyremote.state
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -42,10 +45,12 @@ import moe.n4tsu.agyremote.ui.theme.ThemeSetting
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
@@ -402,6 +407,13 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
     private val syncJobs = HashMap<String, CompletableDeferred<Boolean>>()
     private val lastSyncAt = HashMap<String, Long>()
     private val lastInfoAt = HashMap<String, Long>()
+    private var inForeground = false
+    private var hasBeenBackgrounded = false
+    private var networkChangedSinceForeground = false
+    private var recoverySeq = 0L
+    private var activeNetworkHandle: Long? = null
+    private var seenInitialNetwork = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     /** Live-status words in the UI language; the Activity calls this again when the app language changes. */
     fun localizeStatusWords(c: android.content.Context) {
@@ -426,14 +438,65 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
         localizeStatusWords(app)
         transport.setRelayAllowed(relayAllowed)
         installPushHooks()
+        registerNetworkCallback(app)
         if (devices.isNotEmpty()) viewModelScope.launch { syncAllNow() }
     }
 
-    /** MainActivity onStart: keep every computer in sync while the app is in front. */
-    fun onForeground() { if (devices.isNotEmpty()) startConnecting() }
+    private fun registerNetworkCallback(app: Application) {
+        val cm = runCatching { app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull() ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val handle = network.networkHandle
+                viewModelScope.launch {
+                    if (!seenInitialNetwork) {
+                        seenInitialNetwork = true
+                        activeNetworkHandle = handle
+                        return@launch
+                    }
+                    if (activeNetworkHandle != handle) {
+                        activeNetworkHandle = handle
+                        if (inForeground) {
+                            if (devices.isNotEmpty()) recoverConnection()
+                        } else {
+                            networkChangedSinceForeground = true
+                        }
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                val handle = network.networkHandle
+                viewModelScope.launch {
+                    if (activeNetworkHandle == handle) {
+                        activeNetworkHandle = null
+                        if (!inForeground) networkChangedSinceForeground = true
+                    }
+                }
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
+            networkCallback = cb
+        }
+    }
+
+    /** MainActivity onStart: keep every computer in sync while the app is in front, resetting stale sockets on resume. */
+    fun onForeground() {
+        inForeground = true
+        if (devices.isEmpty()) return
+        val needsRecovery = hasBeenBackgrounded || networkChangedSinceForeground ||
+            devices.any { runtime(it.id).status == DeviceStatus.OFFLINE }
+        hasBeenBackgrounded = false
+        networkChangedSinceForeground = false
+        if (needsRecovery) recoverConnection() else startConnecting()
+    }
 
     /** MainActivity onStop: no polling in the background. */
-    fun onBackground() { connectLoop?.cancel(); connectLoop = null }
+    fun onBackground() {
+        inForeground = false
+        hasBeenBackgrounded = true
+        connectLoop?.cancel()
+        connectLoop = null
+    }
 
     /** Older entry point: (re)starts syncing. */
     fun connect() = startConnecting()
@@ -444,6 +507,27 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
             while (isActive) {
                 kickSyncs()
                 delay(1_300)
+            }
+        }
+    }
+
+    /** Refreshes the P2P endpoint and evicts half-open sockets after background sleep or network switches. */
+    private fun recoverConnection() {
+        connectLoop?.cancel()
+        recoverySeq++
+        lastSyncAt.clear()
+        for (d in devices) {
+            val rt = runtime(d.id)
+            if (rt.status == DeviceStatus.OFFLINE) {
+                deviceStates[d.id] = rt.copy(status = DeviceStatus.STANDBY, error = null)
+            }
+        }
+        val closeExisting = turns.isEmpty()
+        connectLoop = viewModelScope.launch {
+            withContext(Dispatchers.IO) { transport.resetNetwork(closeExisting) }
+            while (isActive) {
+                kickSyncs()
+                delay(FAST_MS)
             }
         }
     }
@@ -498,11 +582,17 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
         }
         val wantInfo = full || announce || System.currentTimeMillis() - (lastInfoAt[deviceId] ?: 0L) >= INFO_MS ||
             runtime(deviceId).status != DeviceStatus.CONNECTED
+        val startSeq = recoverySeq
         val job = CompletableDeferred<Boolean>()
         syncJobs[deviceId] = job
-        val ok = runCatching { performSync(deviceId, wantInfo) }.getOrDefault(false)
+        val ok = runCatching { performSync(deviceId, wantInfo, startSeq) }.getOrDefault(false)
         job.complete(ok)
         if (syncJobs[deviceId] === job) syncJobs.remove(deviceId)
+        val superseded = startSeq != recoverySeq
+        if (superseded) {
+            lastSyncAt.remove(deviceId)
+            return false
+        }
         lastSyncAt[deviceId] = System.currentTimeMillis()
         val d = device(deviceId) ?: return false
         if (ok) {
@@ -515,7 +605,7 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
         return ok
     }
 
-    private suspend fun performSync(deviceId: String, withInfo: Boolean): Boolean {
+    private suspend fun performSync(deviceId: String, withInfo: Boolean, startSeq: Long): Boolean {
         val start = device(deviceId) ?: return false
         val c = client(start)
         val began = System.currentTimeMillis()
@@ -523,13 +613,13 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
         if (withInfo) {
             when (val r = c.info()) {
                 is Result.Ok -> info = r.value
-                is Result.Err -> return syncFailed(deviceId, r.error)
+                is Result.Err -> return if (startSeq != recoverySeq) false else syncFailed(deviceId, r.error)
             }
         }
         val elapsed = System.currentTimeMillis() - began
         val list = when (val r = c.chats()) {
             is Result.Ok -> r
-            is Result.Err -> return syncFailed(deviceId, r.error)
+            is Result.Err -> return if (startSeq != recoverySeq) false else syncFailed(deviceId, r.error)
         }
         if (device(deviceId) == null) return false
         consecutiveFailures = 0
@@ -1972,7 +2062,8 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
         devices = emptyList(); selectedDeviceId = null
         selectedModelId = null; selectedEffortValue = null; selectedModeId = "default"
         currentFolder = null
-        relayAllowed = false; transport.setRelayAllowed(false)
+        relayAllowed = false; transport.setRelayAllowed(false); transport.resetNetwork(closeExisting = true)
+        hasBeenBackgrounded = false; networkChangedSinceForeground = false
         relayAsked = false; relayDeclined = false; consecutiveFailures = 0
         notificationsEnabled = false; groupByFolder = true; folderSort = "recent"; projectsCollapsed = false; onboardingComplete = false
         openFolders.clear(); autoExpandFolders = true; autoExpanded.clear(); draft = ""; draftAttachments.clear()
@@ -1982,6 +2073,10 @@ class WorkspaceViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        networkCallback?.let { cb ->
+            runCatching { (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         PushState.onNewToken = null
         PushState.onGrant = null
         PushState.answerApproval = null
