@@ -153,7 +153,7 @@ class Store(context: Context) {
 
     /** Relay consent applies to every paired computer (iOS: agy.pref.relayAllowed). */
     var relayAllowed: Boolean
-        get() = prefs.getBoolean("relayAllowed", false)
+        get() = prefs.getBoolean("relayAllowed", true)
         set(v) = prefs.edit().putBoolean("relayAllowed", v).apply()
 
     var selectedModelId: String?
