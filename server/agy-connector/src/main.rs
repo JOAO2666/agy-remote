@@ -17,7 +17,7 @@ use agy_p2p_common::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use data_encoding::HEXLOWER;
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -629,10 +629,15 @@ fn restart_self() {
 async fn bind_endpoint(dir: &Path, secret: &SecretKey) -> Result<Endpoint, String> {
     let port_file = dir.join("udp_port");
     let builder = || {
+        // Keepalive probes maintain NAT/relay mappings while phones stay connected.
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(Duration::from_secs(4))
+            .build();
         Endpoint::builder(presets::N0)
             .secret_key(secret.clone())
             .alpns(vec![AGY_ALPN.to_vec()])
             .relay_mode(RelayMode::Default)
+            .transport_config(transport)
     };
     let saved = std::fs::read_to_string(&port_file).ok().and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != 0);
     let mut endpoint = None;
@@ -717,6 +722,7 @@ async fn run_up(dir: PathBuf, verbose: bool) -> Result<(), String> {
     let pusher = Pusher::new(dir.clone(), identity.host_name.clone(), secret);
     let bridge = Bridge::new(identity.host_name.clone(), hw.clone(), os.clone(), dir.clone(), Some(pusher));
     bridge.spawn_cli_watch();
+    bridge.spawn_warmup();
     spawn_auto_update(dir.clone(), bridge.clone());
     spawn_dht_publisher(endpoint.clone(), secret_bytes, dir.clone(), [identity.host_name.clone(), hw, os]);
 

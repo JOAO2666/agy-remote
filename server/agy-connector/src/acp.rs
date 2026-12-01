@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -129,29 +129,41 @@ impl AcpProcess {
             info: OnceLock::new(),
         });
 
-        let reader_side = Arc::clone(&proc);
+        // Hold only a Weak reference in the reader task so dropping AcpProcess lets cleanup run without leaks.
+        let reader_side: Weak<AcpProcess> = Arc::downgrade(&proc);
         let mut lines = BufReader::with_capacity(1024 * 1024, stdout).lines();
         tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Ok(msg) = serde_json::from_str::<Value>(&line) {
-                    reader_side.route(msg);
+                    let Some(proc_ref) = reader_side.upgrade() else {
+                        break;
+                    };
+                    proc_ref.route(msg);
                 }
             }
-            reader_side.running.store(false, Ordering::SeqCst);
-            let orphans: Vec<Waiter> = match reader_side.waiting.lock() {
-                Ok(mut map) => map.drain().map(|(_, w)| w).collect(),
-                Err(_) => Vec::new(),
-            };
-            for w in orphans {
-                let _ = w.send(Err("agy acp exited".into()));
+            if let Some(proc_ref) = reader_side.upgrade() {
+                proc_ref.running.store(false, Ordering::SeqCst);
+                let orphans: Vec<Waiter> = match proc_ref.waiting.lock() {
+                    Ok(mut map) => map.drain().map(|(_, w)| w).collect(),
+                    Err(_) => Vec::new(),
+                };
+                for w in orphans {
+                    let _ = w.send(Err("agy acp exited".into()));
+                }
+                let _ = proc_ref.events.send(Inbound::Exited);
             }
-            let _ = reader_side.events.send(Inbound::Exited);
         });
 
         // Form questions: agy sends `ask_question` as `elicitation/create` (answered on the phone)
         // instead of writing the questions into its reply and ending the turn.
         let hello = json!({ "protocolVersion": 1, "clientCapabilities": { "elicitation": { "form": {} } } });
-        let reply = proc.call("initialize", hello, Duration::from_secs(30)).await?;
+        let reply = match proc.call("initialize", hello, Duration::from_secs(30)).await {
+            Ok(r) => r,
+            Err(e) => {
+                proc.kill().await;
+                return Err(e);
+            }
+        };
         let agent = reply.get("agentInfo").cloned().unwrap_or_default();
         proc.info.get_or_init(|| agent);
         Ok(proc)
@@ -263,5 +275,36 @@ impl AcpProcess {
 
     pub fn is_alive(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn weak_reader_does_not_keep_acp_process_alive() {
+        let child = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) { &["/C", "exit 0"][..] } else { &[][..] })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn trivial process");
+        let mut child = child;
+        let stdin = child.stdin.take().unwrap();
+        let (events, _) = broadcast::channel(8);
+        let proc = Arc::new(AcpProcess {
+            writer: Mutex::new(stdin),
+            waiting: StdMutex::new(HashMap::new()),
+            counter: AtomicU64::new(1),
+            events,
+            child: Mutex::new(Some(child)),
+            running: AtomicBool::new(true),
+            info: OnceLock::new(),
+        });
+        let weak = Arc::downgrade(&proc);
+        assert!(weak.upgrade().is_some());
+        drop(proc);
+        assert!(weak.upgrade().is_none());
     }
 }

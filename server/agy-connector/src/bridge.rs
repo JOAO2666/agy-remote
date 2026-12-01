@@ -26,7 +26,8 @@ use tracing::{info, warn};
 /// Protocol version reported in `connector.info`.
 pub const PROTOCOL: u64 = 1;
 
-const CHAT_LIST_TTL: Duration = Duration::from_secs(4);
+const CHAT_LIST_TTL: Duration = Duration::from_secs(15);
+const CHAT_LIST_STALE_MAX: Duration = Duration::from_secs(120);
 const LIMITS_TTL: Duration = Duration::from_secs(60);
 const QUESTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const READER_LOG_LIMIT: u64 = 4 * 1024 * 1024;
@@ -1190,6 +1191,8 @@ pub struct Bridge {
     saved: StdMutex<Saved>,
     main: Mutex<Option<Arc<AcpProcess>>>,
     preparing: Mutex<()>,
+    list_lock: Mutex<()>,
+    list_refreshing: AtomicBool,
 }
 
 impl Bridge {
@@ -1211,6 +1214,8 @@ impl Bridge {
             saved: StdMutex::new(saved),
             main: Mutex::new(None),
             preparing: Mutex::new(()),
+            list_lock: Mutex::new(()),
+            list_refreshing: AtomicBool::new(false),
         })
     }
 
@@ -1508,12 +1513,47 @@ impl Bridge {
 
     // MARK: chats and folders
 
-    async fn list_chats(&self) -> Outcome<Vec<ChatEntry>> {
+    /// Pre-warms catalog, agy info, and cached chats at connector startup so the first phone
+    /// request is served without spawning a reader process inline.
+    pub fn spawn_warmup(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = me.info().await;
+        });
+    }
+
+    fn trigger_chat_refresh(self: &Arc<Self>) {
+        if self
+            .list_refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let _reset = ResetFlag(&me.list_refreshing);
+            let _ = me.fetch_chats_uncached().await;
+        });
+    }
+
+    async fn fetch_chats_uncached(&self) -> Outcome<Vec<ChatEntry>> {
+        let _guard = self.list_lock.lock().await;
         if let Some((at, list)) = &self.state.lock().await.chat_cache
-            && at.elapsed() < CHAT_LIST_TTL
+            && at.elapsed() < Duration::from_secs(2)
         {
             return Ok(list.clone());
         }
+        self.fetch_chats_locked().await
+    }
+
+    async fn fetch_chats_locked(&self) -> Outcome<Vec<ChatEntry>> {
         let reader = self.reader().await?;
         let paged = async {
             let mut found = Vec::new();
@@ -1553,7 +1593,30 @@ impl Bridge {
         Ok(list)
     }
 
-    async fn titles(&self) -> HashMap<String, String> {
+    /// Returns cached chats immediately (stale-while-revalidate up to 120s) and serializes any
+    /// blocking `agy acp` reader refresh so fast polling never spawns concurrent readers.
+    async fn list_chats(self: &Arc<Self>) -> Outcome<Vec<ChatEntry>> {
+        if let Some((at, list)) = &self.state.lock().await.chat_cache {
+            let age = at.elapsed();
+            if age < CHAT_LIST_TTL {
+                return Ok(list.clone());
+            }
+            if age < CHAT_LIST_STALE_MAX {
+                let cached = list.clone();
+                self.trigger_chat_refresh();
+                return Ok(cached);
+            }
+        }
+        let _guard = self.list_lock.lock().await;
+        if let Some((at, list)) = &self.state.lock().await.chat_cache
+            && at.elapsed() < CHAT_LIST_TTL
+        {
+            return Ok(list.clone());
+        }
+        self.fetch_chats_locked().await
+    }
+
+    async fn titles(self: &Arc<Self>) -> HashMap<String, String> {
         self.list_chats()
             .await
             .map(|l| l.into_iter().map(|c| (c.id, c.title)).collect())
@@ -1597,7 +1660,7 @@ impl Bridge {
         known
     }
 
-    async fn all_known_folders(&self) -> Vec<String> {
+    async fn all_known_folders(self: &Arc<Self>) -> Vec<String> {
         let chats = self.list_chats().await.unwrap_or_default();
         self.known_folders(&chats)
     }
@@ -1650,7 +1713,7 @@ impl Bridge {
 
     // MARK: methods
 
-    async fn info(&self) -> Outcome<Value> {
+    async fn info(self: &Arc<Self>) -> Outcome<Value> {
         let need_catalog = {
             let st = self.state.lock().await;
             st.catalog.as_ref().is_none_or(|c| c.models.is_empty())
@@ -1710,7 +1773,7 @@ impl Bridge {
         }))
     }
 
-    async fn chats_list(&self) -> Outcome<Value> {
+    async fn chats_list(self: &Arc<Self>) -> Outcome<Value> {
         let chats = self.list_chats().await?;
         let st = self.state.lock().await;
         let rows: Vec<Value> = chats
@@ -1739,7 +1802,7 @@ impl Bridge {
         merged.to_json()
     }
 
-    async fn chat_open(&self, params: &Value) -> Outcome<Value> {
+    async fn chat_open(self: &Arc<Self>, params: &Value) -> Outcome<Value> {
         let chat = text_param(params, "chatId").ok_or_else(|| bad("chatId missing"))?;
         if !valid_chat_id(&chat) {
             return Err(bad("invalid chatId"));
@@ -1804,7 +1867,7 @@ impl Bridge {
         }))
     }
 
-    async fn set_folder(&self, params: &Value) -> Outcome<Value> {
+    async fn set_folder(self: &Arc<Self>, params: &Value) -> Outcome<Value> {
         let chat = text_param(params, "chatId").filter(|c| valid_chat_id(c)).ok_or_else(|| bad("chatId"))?;
         let folder = text_param(params, "folder").ok_or_else(|| bad("folder missing"))?;
         let known = self.all_known_folders().await;
@@ -1814,7 +1877,11 @@ impl Bridge {
             .ok_or_else(|| BridgeError::new("not_allowed", "not a known folder"))?;
         self.saved().folders.insert(chat, spelling);
         self.persist("folders");
-        self.state.lock().await.chat_cache = None;
+        {
+            let mut st = self.state.lock().await;
+            Self::mark_chat_cache_stale(&mut st);
+        }
+        self.trigger_chat_refresh();
         Ok(json!({}))
     }
 
@@ -1971,7 +2038,7 @@ impl Bridge {
         let _ = proc.respond(rpc_id, reply).await;
     }
 
-    async fn files_search(&self, params: &Value) -> Outcome<Value> {
+    async fn files_search(self: &Arc<Self>, params: &Value) -> Outcome<Value> {
         let folder = text_param(params, "folder").ok_or_else(|| bad("folder missing"))?;
         let query = s_at(params, "query").unwrap_or("").to_string();
         if !is_known_folder(&folder, &self.all_known_folders().await) {
@@ -1994,7 +2061,7 @@ impl Bridge {
 
     /// `files.read`: a file an agent reply links to, for the phone to show. Only files in the
     /// computer's known folders or in agy's artifact folder, never the connector's own files.
-    async fn files_read(&self, params: &Value) -> Outcome<Value> {
+    async fn files_read(self: &Arc<Self>, params: &Value) -> Outcome<Value> {
         let link = text_param(params, "path").ok_or_else(|| bad("path missing"))?;
         let chat = text_param(params, "chatId").filter(|c| valid_chat_id(c));
         let folder = match &chat {
@@ -2114,6 +2181,16 @@ impl Bridge {
         }
     }
 
+    fn mark_chat_cache_stale(st: &mut State) {
+        if let Some((at, _)) = &mut st.chat_cache {
+            if let Some(aged) = Instant::now().checked_sub(CHAT_LIST_TTL) {
+                *at = aged;
+            } else {
+                st.chat_cache = None;
+            }
+        }
+    }
+
     async fn run_turn(self: Arc<Self>, request_id: String, params: Value, tx: mpsc::UnboundedSender<Value>) {
         let mut chat: Option<String> = None;
         let outcome = self.turn_inner(&request_id, &params, &tx, &mut chat).await;
@@ -2128,13 +2205,16 @@ impl Bridge {
                 pusher.notify(Event::TurnFailed { session_id: id, title: &title, code: e.code, error: &e.message }).await;
             }
         }
-        let mut st = self.state.lock().await;
-        st.requests.remove(&request_id);
-        if let Some(id) = &chat {
-            st.turns.remove(id);
-            st.release_questions(id);
+        {
+            let mut st = self.state.lock().await;
+            st.requests.remove(&request_id);
+            if let Some(id) = &chat {
+                st.turns.remove(id);
+                st.release_questions(id);
+            }
+            Self::mark_chat_cache_stale(&mut st);
         }
-        st.chat_cache = None;
+        self.trigger_chat_refresh();
     }
 
     async fn turn_inner(
